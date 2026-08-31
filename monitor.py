@@ -5,6 +5,7 @@ monitor.py — 多网站健康检测
   1. ERP系统       https://erp.bjjcz.cn      四层检测
   2. 激光云平台    https://www.laser-cloud.cn  登录检测
   3. 智能客服助手  https://erp.bjjcz.cn      AI对话检测
+  4. CRM系统       https://crm.bjjcz.cn       四层检测
 
 推送规则：
   - 企业微信：每次都发，正常绿色，慢响应橙色，异常红色
@@ -12,6 +13,7 @@ monitor.py — 多网站健康检测
 
 异常定义：接口调用失败、超时、返回非成功状态码
 慢响应定义：成功但响应时间超过阈值
+后续持续维护
 """
 
 import os
@@ -21,17 +23,20 @@ import socket
 import smtplib
 from datetime import datetime, date
 from email.mime.text import MIMEText
+
 import requests
 
 TIMEOUT        = int(os.environ.get("TIMEOUT", "8"))
 SLOW_MS        = int(os.environ.get("SLOW_MS", "8000"))
-AI_TIMEOUT     = int(os.environ.get("AI_TIMEOUT", "60"))  # AI响应超时（秒）
+AI_TIMEOUT     = int(os.environ.get("AI_TIMEOUT", "60"))   # AI响应超时（秒）
 AI_SLOW_MS     = int(os.environ.get("AI_SLOW_MS", "30000"))  # AI慢响应阈值（毫秒）
 
 ERP_USERNAME   = os.environ.get("ERP_USERNAME", "")
 ERP_PASSWORD   = os.environ.get("ERP_PASSWORD", "")
 LC_USERNAME    = os.environ.get("LC_USERNAME", "")
 LC_PASSWORD    = os.environ.get("LC_PASSWORD", "")
+CRM_USERNAME   = os.environ.get("CRM_USERNAME", "")
+CRM_PASSWORD   = os.environ.get("CRM_PASSWORD", "")
 AI_BEARER_TOKEN = os.environ.get("AI_BEARER_TOKEN", "app-Ew6QMH5ur2ysNT16uTy08lrp")
 
 WECOM_WEBHOOK  = os.environ.get("WECOM_WEBHOOK", "")
@@ -204,13 +209,13 @@ def check_ai_service():
     try:
         headers = {
             "Authorization": f"Bearer {AI_BEARER_TOKEN}",
-            "Content-Type": "application/json"
+            "Content-Type": "application/json",
         }
         payload = {
             "inputs": {},
             "query": "变量文本怎么从 Excel 表格里动态读取数据？",
             "response_mode": "streaming",
-            "user": "monitor-bot"
+            "user": "monitor-bot",
         }
 
         resp = requests.post(
@@ -218,49 +223,43 @@ def check_ai_service():
             json=payload,
             headers=headers,
             timeout=AI_TIMEOUT,
-            stream=True
+            stream=True,
         )
 
         ms = int((time.monotonic() - start) * 1000)
 
-        # 检查状态码
         if resp.status_code != 200:
             layers.append({
                 "layer": "AI对话层",
                 "ok": False,
                 "ms": ms,
-                "detail": f"HTTP {resp.status_code} 接口异常"
+                "detail": f"HTTP {resp.status_code} 接口异常",
             })
             return {"name": "智能客服助手", "base_url": BASE, "layers": layers}
 
-        # 验证流式响应 - 检查整个workflow是否完成
+        # 验证流式响应 — 检查整个 workflow 是否完成
         has_message = False
         has_workflow_finished = False
 
         for line in resp.iter_lines():
             if line:
-                decoded = line.decode('utf-8')
-
-                # 检查是否有消息内容
+                decoded = line.decode("utf-8")
                 if '"event":"message"' in decoded or '"event": "message"' in decoded:
                     has_message = True
-
-                # 检查workflow是否完成
                 if '"event":"workflow_finished"' in decoded or '"event": "workflow_finished"' in decoded:
                     has_workflow_finished = True
                     break
 
         ms = int((time.monotonic() - start) * 1000)
 
-        # 判断结果
         if has_workflow_finished and has_message:
             detail = f"AI响应正常 workflow完成 HTTP {resp.status_code}"
             ok = True
         elif has_message and not has_workflow_finished:
-            detail = f"AI响应超时（workflow未完成）"
+            detail = "AI响应超时（workflow未完成）"
             ok = False
         else:
-            detail = f"AI无响应（无消息返回）"
+            detail = "AI无响应（无消息返回）"
             ok = False
 
         layers.append({"layer": "AI对话层", "ok": ok, "ms": ms, "detail": detail})
@@ -274,11 +273,74 @@ def check_ai_service():
     return {"name": "智能客服助手", "base_url": BASE, "layers": layers}
 
 
+# ── CRM 检测 ──────────────────────────────────────────────────
+
+def check_crm():
+    BASE = "https://crm.bjjcz.cn"
+    layers = []
+
+    r1 = check_tcp("crm.bjjcz.cn", 443)
+    layers.append(r1)
+    if not r1["ok"]:
+        layers += [skip_fail("页面层", "连通失败"), skip_fail("登录层", "连通失败"), skip_fail("业务层", "连通失败")]
+        return {"name": "CRM系统", "base_url": BASE, "layers": layers}
+
+    layers.append(check_page(f"{BASE}/index.html"))
+
+    # 登录
+    start = time.monotonic()
+    token = None
+    try:
+        resp = requests.post(
+            f"{BASE}/login",
+            json={"username": CRM_USERNAME, "password": CRM_PASSWORD},
+            headers={"Content-Type": "application/json"},
+            timeout=TIMEOUT,
+        )
+        ms = int((time.monotonic() - start) * 1000)
+        body = resp.json()
+        token = (body.get("data") or {}).get("adminToken")
+        ok = body.get("code") == 0 and bool(token)
+        detail = f"登录成功 HTTP {resp.status_code}" if ok else f"登录失败 code={body.get('code')} msg={body.get('msg')}"
+        layers.append({"layer": "登录层", "ok": ok, "ms": ms, "detail": detail})
+    except requests.exceptions.Timeout:
+        layers.append({"layer": "登录层", "ok": False, "ms": -1, "detail": "登录超时"})
+    except Exception as e:
+        layers.append({"layer": "登录层", "ok": False, "ms": -1, "detail": str(e)})
+
+    # 业务层 — 查询登录用户信息
+    if token:
+        start = time.monotonic()
+        try:
+            resp = requests.post(
+                f"{BASE}/adminUser/queryLoginUser",
+                headers={"Admin-Token": token},
+                timeout=TIMEOUT,
+            )
+            ms = int((time.monotonic() - start) * 1000)
+            body = resp.json()
+            ok = body.get("code") == 0 and bool(body.get("data"))
+            detail = f"用户信息获取成功 HTTP {resp.status_code}" if ok else f"用户信息获取失败 code={body.get('code')}"
+            layers.append({"layer": "业务层", "ok": ok, "ms": ms, "detail": detail})
+        except requests.exceptions.Timeout:
+            layers.append({"layer": "业务层", "ok": False, "ms": -1, "detail": "请求超时"})
+        except Exception as e:
+            layers.append({"layer": "业务层", "ok": False, "ms": -1, "detail": str(e)})
+        # 登出
+        try:
+            requests.post(f"{BASE}/logout", headers={"Admin-Token": token}, timeout=5)
+        except Exception:
+            pass
+    else:
+        layers.append(skip_fail("业务层", "登录失败无 token"))
+
+    return {"name": "CRM系统", "base_url": BASE, "layers": layers}
+
+
 # ── 判断状态 ──────────────────────────────────────────────────
 
 def get_status(layers, slow_threshold=None):
     """返回 ok / slow / error"""
-    # 特殊处理：智能客服助手使用AI专用的慢响应阈值
     if slow_threshold is None:
         slow_threshold = SLOW_MS
 
@@ -291,28 +353,24 @@ def get_status(layers, slow_threshold=None):
     return "ok", []
 
 
+def _slow_threshold(result):
+    """根据服务名返回对应的慢响应阈值。"""
+    return AI_SLOW_MS if result["name"] == "智能客服助手" else SLOW_MS
+
+
 # ── 推送 ──────────────────────────────────────────────────────
 
 def push_wecom(all_results, now_str):
     if not WECOM_WEBHOOK:
         return
 
+    statuses = [(r, get_status(r["layers"], _slow_threshold(r))[0]) for r in all_results]
+    has_error = any(s == "error" for _, s in statuses)
+    has_slow  = any(s == "slow"  for _, s in statuses)
+
     lines = []
 
-    # 检测每个服务的状态，智能客服助手使用AI专用阈值
-    statuses = []
-    for r in all_results:
-        if r["name"] == "智能客服助手":
-            status, _ = get_status(r["layers"], AI_SLOW_MS)
-        else:
-            status, _ = get_status(r["layers"])
-        statuses.append((r, status))
-
-    has_error = any(status == "error" for _, status in statuses)
-    has_slow  = any(status == "slow" for _, status in statuses)
-
     if not has_error and not has_slow:
-        # 全部正常，绿色
         lines.append('<font color="info">✅ 全部服务正常</font>')
         lines.append(f'> 检测时间：{now_str}')
         lines.append("")
@@ -321,17 +379,10 @@ def push_wecom(all_results, now_str):
             avg = int(sum(valid_ms) / len(valid_ms)) if valid_ms else 0
             lines.append(f'> ✅ **{r["name"]}** 均{avg}ms')
     else:
-        # 有问题，逐个展示
-        if has_error:
-            header_color = "warning"
-            header_icon = "🔴"
-            header_text = "服务异常"
-        else:
-            header_color = "comment"
-            header_icon = "⚠️"
-            header_text = "响应偏慢"
-
-        problem_names = "、".join(r["name"] for r, status in statuses if status != "ok")
+        header_color = "warning" if has_error else "comment"
+        header_icon  = "🔴" if has_error else "⚠️"
+        header_text  = "服务异常" if has_error else "响应偏慢"
+        problem_names = "、".join(r["name"] for r, s in statuses if s != "ok")
         lines.append(f'<font color="{header_color}">{header_icon} {header_text} | {problem_names}</font>')
         lines.append(f'> 检测时间：{now_str}')
         lines.append("")
@@ -339,16 +390,13 @@ def push_wecom(all_results, now_str):
         for r, status in statuses:
             status_icon = {"ok": "✅", "slow": "⚠️", "error": "🔴"}[status]
             lines.append(f'> {status_icon} **{r["name"]}**')
-
-            # 判断当前服务使用的慢响应阈值
-            slow_threshold = AI_SLOW_MS if r["name"] == "智能客服助手" else SLOW_MS
-
+            threshold = _slow_threshold(r)
             for layer in r["layers"]:
                 if "跳过" in layer["detail"]:
                     continue
                 if not layer["ok"]:
                     icon = "❌"
-                elif layer["ms"] > slow_threshold and layer["ms"] > 0:
+                elif layer["ms"] > threshold and layer["ms"] > 0:
                     icon = "⚠️"
                 else:
                     icon = "✅"
@@ -405,37 +453,31 @@ def main():
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     print(f"\n{'='*50}\n检测时间: {now_str}\n{'='*50}")
 
-    # 执行检测
     all_results = []
-    for checker in [check_erp, check_laser_cloud, check_ai_service]:
+    for checker in [check_erp, check_laser_cloud, check_ai_service, check_crm]:
         result = checker()
         all_results.append(result)
-
-        # 智能客服助手使用AI专用阈值
-        if result["name"] == "智能客服助手":
-            status, _ = get_status(result["layers"], AI_SLOW_MS)
-        else:
-            status, _ = get_status(result["layers"])
-
+        status, _ = get_status(result["layers"], _slow_threshold(result))
         print(f"\n[{result['name']}] 状态: {status}")
         for layer in result["layers"]:
             ms_str = f"{layer['ms']}ms" if layer["ms"] > 0 else "-"
             print(f"  {'✅' if layer['ok'] else '❌'} {layer['layer']}: {layer['detail']} ({ms_str})")
 
-    # 推送企业微信（每次）
+    # 企业微信（每次）
     push_wecom(all_results, now_str)
 
-    # 邮件/Server酱 仅异常时推送（慢响应不发邮件，避免打扰）
+    # 邮件/Server酱（仅异常）
     has_error = any(
-        get_status(r["layers"], AI_SLOW_MS if r["name"] == "智能客服助手" else SLOW_MS)[0] == "error"
+        get_status(r["layers"], _slow_threshold(r))[0] == "error"
         for r in all_results
     )
 
     if has_error:
         lines = [f"检测时间: {now_str}", ""]
         for r in all_results:
-            status, _ = get_status(r["layers"], AI_SLOW_MS if r["name"] == "智能客服助手" else SLOW_MS)
-            lines.append(f"【{r['name']}】{'正常' if status == 'ok' else ('响应慢' if status == 'slow' else '异常')}")
+            status, _ = get_status(r["layers"], _slow_threshold(r))
+            label = "正常" if status == "ok" else ("响应慢" if status == "slow" else "异常")
+            lines.append(f"【{r['name']}】{label}")
             for layer in r["layers"]:
                 if "跳过" not in layer["detail"]:
                     icon = "✅" if layer["ok"] else "❌"
@@ -445,15 +487,14 @@ def main():
 
         error_names = "、".join(
             r["name"] for r in all_results
-            if get_status(r["layers"], AI_SLOW_MS if r["name"] == "智能客服助手" else SLOW_MS)[0] == "error"
+            if get_status(r["layers"], _slow_threshold(r))[0] == "error"
         )
         title = f"🔴 服务告警 | {error_names} 异常"
         content = "\n".join(lines)
         push_email(title, content)
         push_serverchan(title, content)
 
-    all_ok = not has_error
-    sys.exit(0 if all_ok else 1)
+    sys.exit(0 if not has_error else 1)
 
 
 if __name__ == "__main__":

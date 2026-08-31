@@ -12,9 +12,19 @@ set AI_BEARER_TOKEN=app-Ew6QMH5ur2ysNT16uTy08lrp
 set TIMEOUT=8
 set SLOW_MS=8000
 
-echo AI_BEARER_TOKEN: %AI_BEARER_TOKEN%
-echo TIMEOUT: %TIMEOUT%
-echo SLOW_MS: %SLOW_MS%
+REM ERP credentials
+set ERP_USERNAME=
+set ERP_PASSWORD=
+
+REM CRM credentials
+set CRM_USERNAME=
+set CRM_PASSWORD=
+
+REM Laser Cloud credentials
+set LC_USERNAME=
+set LC_PASSWORD=
+
+echo Running monitor...
 echo.
 
 python monitor.py
