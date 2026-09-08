@@ -454,7 +454,8 @@ def main():
     print(f"\n{'='*50}\n检测时间: {now_str}\n{'='*50}")
 
     all_results = []
-    for checker in [check_erp, check_laser_cloud, check_ai_service, check_crm]:
+    # check_crm 去掉crm监测
+    for checker in [check_erp, check_laser_cloud, check_ai_service]:
         result = checker()
         all_results.append(result)
         status, _ = get_status(result["layers"], _slow_threshold(result))
